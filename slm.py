@@ -33,7 +33,7 @@ import av
 from playwright.sync_api import sync_playwright
 
 # Top Controls
-slm_environment_version = None
+slm_environment_version = "PRERELEASE"
 slm_environment_port = None
 
 # Current Stable Release
@@ -42,7 +42,7 @@ slm_port = os.environ.get("SLM_PORT")
 
 # Current Development State
 if slm_environment_version == "PRERELEASE":
-    slm_version = "v2026.10.21.1113"
+    slm_version = "v2026.12.12.1749"
 if slm_environment_port == "PRERELEASE":
     slm_port = 5003
 
@@ -11684,7 +11684,7 @@ def get_online_video(url, parse_type):
             ydl_opts['extractor_args']['youtubepot-bgutilhttp']['base_url'] = [settings_potokens_url]
 
         else:
-            ydl_opts['extractor_args']['youtube']['player_skip'] = ['configs', 'webpage']       # Skip player configuration, webpage
+            ydl_opts['extractor_args']['youtube']['player_skip'] = ['configs']                  # Skip player configuration
             ydl_opts['extractor_args']['youtube']['formats'] = ['missing_pot']                  # Stop testing for PO token
 
     for youtube_player_client in youtube_player_clients:
@@ -19395,10 +19395,31 @@ def initial_data(csv_file):
             },
             {
                 "active": "On",
-                "contains_string": r"peacocktv.com/watch/asset/.+?/([a-zA-Z0-9\\\\-]+)$",
+                "contains_string": r"peacocktv.com/watch/asset/.+?/([a-zA-Z0-9\-]+)$",
                 "object_type": "MOVIE or SHOW",
                 "replace_type": "Replace pattern (REGEX) with...",
-                "replace_string": r'peacocktv.com/deeplink?deeplinkData={"pvid":"\\1","type":"PROGRAMME","action":"PLAY"}'
+                "replace_string": r'peacocktv.com/deeplink?deeplinkData={"pvid":"\1","type":"PROGRAMME","action":"PLAY"}'
+            },
+            {
+                "active": "On",
+                "contains_string": r"^https:\/\/www\.paramountplus\.com\/movies\/[^\/]+\/([^\/]+)\/?$",
+                "object_type": "MOVIE",
+                "replace_type": "Replace pattern (REGEX) with...",
+                "replace_string": r'pplus://www.paramountplus.com/movies/video/\1'
+            },
+            {
+                "active": "On",
+                "contains_string": r"^https:\/\/www\.paramountplus\.com\/shows\/[^\/]+\/video\/([^\/]+)\/?.*$",
+                "object_type": "SHOW",
+                "replace_type": "Replace pattern (REGEX) with...",
+                "replace_string": r'pplus://www.paramountplus.com/shows/video/\1'
+            },
+            {
+                "active": "On",
+                "contains_string": r"www.amcplus.com",
+                "object_type": "MOVIE or SHOW",
+                "replace_type": "Replace entire Stream Link with...",
+                "replace_string": r"amcplus://"
             }
         ]
 
@@ -20414,11 +20435,14 @@ def get_channels_dvr_json(selection):
                     for collection in results_base_json:
                         collection_name = collection.get("Name", "Unknown Collection")
                         items = collection.get("Items", [])
-                        for item in items:
-                            results_library.append({
-                                "program_id": item,
-                                "library_collection_name": collection_name
-                            })
+                        collection_type = collection.get("Type", "Unknown Collection")
+
+                        if collection_type != 'files':
+                            for item in items:
+                                results_library.append({
+                                    "program_id": item,
+                                    "library_collection_name": collection_name
+                                })
 
                     results_library = sorted(results_library, key=lambda x: sort_key(x["library_collection_name"].casefold()))                    
 
@@ -21021,6 +21045,7 @@ video_providers = [
 ]
 youtube_player_clients_potoken_off = [
     'mweb'
+    'tv_simply'
 ]
 youtube_player_clients_potoken_on = [
     'visionos'
