@@ -7,6 +7,8 @@ RUN apt-get update && apt-get install -y \
     libffi-dev \
     python3-dev \
     curl \
+    xvfb \
+    xauth \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -16,7 +18,7 @@ WORKDIR /app
 # Copy the requirements file into the container
 COPY requirements.txt .
 
-# Debugging step: Print the contents of requirements.txt
+# Show the requirements in the build output.
 RUN cat requirements.txt
 
 # Install any needed packages specified in requirements.txt
@@ -52,11 +54,17 @@ RUN pip install --force-reinstall "yt-dlp[default] @ https://github.com/yt-dlp/y
 # Copy the rest of the application code into the container
 COPY . .
 
+# Keep Xvfb and the application under a signal-forwarding init process.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+
 # Make port 5000 available to the world outside this container
 EXPOSE 5000
 
 # Define environment variable
 ENV PORT=5000
 
-# Run slm.py when the container launches
-CMD ["python", "slm.py"]
+# Run the application with a virtual display for headed Playwright Chromium.
+ENTRYPOINT ["tini", "-g", "--"]
+CMD ["xvfb-run", "-a", "python", "slm.py"]

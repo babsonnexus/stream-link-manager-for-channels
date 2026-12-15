@@ -30,7 +30,7 @@ from collections import OrderedDict
 import tubescrape
 import curl_cffi
 import av
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 # Top Controls
 slm_environment_version = "PRERELEASE"
@@ -42,7 +42,7 @@ slm_port = os.environ.get("SLM_PORT")
 
 # Current Development State
 if slm_environment_version == "PRERELEASE":
-    slm_version = "v2026.12.12.1749"
+    slm_version = "v2026.12.15.1346"
 if slm_environment_port == "PRERELEASE":
     slm_port = 5003
 
@@ -13733,13 +13733,26 @@ def get_gracenote_maps():
 
         try:
             if gracenote_national_country == 'usa':
-                response = requests.get(gracenote_source_url_national_usa, headers=url_headers_extended, timeout=15)
+                gracenote_source_url_national = gracenote_source_url_national_usa
             elif gracenote_national_country == 'can':
-                response = requests.get(gracenote_source_url_national_can, headers=url_headers_extended, timeout=15)
-            
-            if response.status_code == 200:
-                gracenote_national_providers_matches = re.findall(r'<a\s+[^>]*href=["\'][^"\']*/([^"\'/]+)["\'][^>]*>(.*?)</a>', response.text, re.IGNORECASE | re.DOTALL)
+                gracenote_source_url_national = gracenote_source_url_national_can
 
+            with set_playwright_environment(), sync_playwright() as sync_playwright_session:
+                browser, page = open_webpage_for_scrape(
+                    sync_playwright_session,
+                    gracenote_source_url_national,
+                    delay_ms=7000
+                )
+                try:
+                    page_content = page.content()
+                    page_title = page.title()
+                finally:
+                    browser.close()
+
+            gracenote_national_providers_matches = re.findall(r'<a\s+[^>]*href=["\'][^"\']*/([^"\'/]+)["\'][^>]*>(.*?)</a>', page_content, re.IGNORECASE | re.DOTALL)
+            if not gracenote_national_providers_matches:
+                print(f"{current_time()} ERROR: Failed to retrieve national providers from '{gracenote_source_url_national}': no provider links were found on page '{page_title}'.")
+            else:
                 for gracenote_national_providers_id, gracenote_national_providers_inner_html in gracenote_national_providers_matches:
                     gracenote_national_providers_div_match = re.search(r'<div\s+[^>]*>\s*national\s*</div>', gracenote_national_providers_inner_html, re.IGNORECASE)
                     if gracenote_national_providers_div_match:
@@ -13755,7 +13768,9 @@ def get_gracenote_maps():
         gracenote_maps = []
         gracenote_maps_station_gracenote_id_lookup = set()
 
-        for gracenote_provider in gracenote_providers:
+        gracenote_provider_index = 0
+        while gracenote_provider_index < len(gracenote_providers):
+            gracenote_provider = gracenote_providers[gracenote_provider_index]
             ##### FOR UNIT TESTING PURPOSES
             # if "OTA" not in gracenote_provider:
             #     continue
@@ -13768,21 +13783,21 @@ def get_gracenote_maps():
             gracenote_maps_provider_show = []
 
             try:
-                response = requests.get(gracenote_source_url, headers=url_headers_extended, timeout=15)
+                with set_playwright_environment(), sync_playwright() as sync_playwright_session:
+                    browser, page = open_webpage_for_scrape(
+                        sync_playwright_session,
+                        gracenote_source_url,
+                        dismiss_selectors=(
+                            "text=Continue without supporting us",
+                            "button:has-text('DISABLE')",
+                            "button:has-text('Go back')"
+                        ),
+                        delay_ms=7000
+                    )
 
-                if response.status_code == 200:
-                    with set_playwright_environment(), sync_playwright() as sync_playwright_session:
-                        browser, page = open_webpage_for_scrape(
-                            sync_playwright_session,
-                            gracenote_source_url,
-                            dismiss_selectors=(
-                                "text=Continue without supporting us",
-                                "button:has-text('DISABLE')",
-                                "button:has-text('Go back')"
-                            ),
-                            delay_ms=2000
-                        )
+                    retry_page_after_http_429(page)
 
+                    if page.locator("#channels").count() > 0:
                         seen_station_ids = set()
                         seen_cb_indexes = set()
                         processed_cb_indexes = set()
@@ -13796,12 +13811,21 @@ def get_gracenote_maps():
                         while True:
                             page.evaluate("window.scrollBy(0, 600)")
                             page.wait_for_timeout(1200)
+                            if retry_page_after_http_429(page):
+                                processed_cb_indexes.clear()
+                                stable_cycles = 0
+                                continue
 
                             visible_cb_indexes = page.locator("#channels [data-cb-index]").evaluate_all("""
                                 (nodes) => nodes
                                     .map(node => Number(node.getAttribute("data-cb-index")))
                                     .filter(value => !Number.isNaN(value))
                             """)
+
+                            if retry_page_after_http_429(page):
+                                processed_cb_indexes.clear()
+                                stable_cycles = 0
+                                continue
 
                             if not visible_cb_indexes:
                                 break
@@ -13885,6 +13909,11 @@ def get_gracenote_maps():
                                 if int(new_ids_this_pass) > 0:
                                     print(f"{current_time()} INFO: In provider '{gracenote_provider}' added {new_ids_this_pass} new records. So far have found {len(gracenote_maps_provider):,} Gracenote IDs, with {provider_missing:,} skipped due to missing Gracenote IDs and {provider_other_skips:,} skipped due to a previous entry.")
 
+                            if retry_page_after_http_429(page):
+                                processed_cb_indexes.clear()
+                                stable_cycles = 0
+                                continue
+
                             current_station_count = len(seen_station_ids)
 
                             if current_station_count == last_station_count:
@@ -13894,6 +13923,10 @@ def get_gracenote_maps():
                                 last_station_count = current_station_count
 
                             if stable_cycles >= 4:
+                                if retry_page_after_http_429(page):
+                                    processed_cb_indexes.clear()
+                                    stable_cycles = 0
+                                    continue
                                 break
 
                         print(f"{current_time()} INFO: For Gracenote maps, provider '{gracenote_provider}' returned {len(gracenote_maps_provider):,} stations, with {provider_missing:,} skipped due to missing Gracenote IDs and {provider_other_skips:,} skipped due to a previous entry.")
@@ -13914,7 +13947,8 @@ def get_gracenote_maps():
                                 '#grid [data-source] [data-id]'
                             ) !== null
                         """,
-                            wait_timeout=120000
+                            wait_timeout=120000,
+                            delay_ms=7000
                         )
 
                         seen_show_station_ids = set()
@@ -13932,6 +13966,11 @@ def get_gracenote_maps():
                         while True:
                             page.evaluate("window.scrollBy(0, 600)")
                             page.wait_for_timeout(1200)
+                            if retry_page_after_http_429(page):
+                                processed_grid_block_ids.clear()
+                                show_stable_cycles = 0
+                                show_no_progress_cycles = 0
+                                continue
 
                             show_station_count_before_pass = len(seen_show_station_ids)
                             new_shows_this_pass = 0
@@ -13941,6 +13980,12 @@ def get_gracenote_maps():
                                     .map(node => node.id)
                                     .filter(value => value)
                             """)
+
+                            if retry_page_after_http_429(page):
+                                processed_grid_block_ids.clear()
+                                show_stable_cycles = 0
+                                show_no_progress_cycles = 0
+                                continue
 
                             if not visible_grid_block_ids:
                                 break
@@ -13959,9 +14004,19 @@ def get_gracenote_maps():
                                 show_no_progress_cycles += 1
 
                                 if expected_show_station_ids.issubset(seen_show_station_ids):
+                                    if retry_page_after_http_429(page):
+                                        processed_grid_block_ids.clear()
+                                        show_stable_cycles = 0
+                                        show_no_progress_cycles = 0
+                                        continue
                                     break
 
                                 if show_no_progress_cycles >= 20:
+                                    if retry_page_after_http_429(page):
+                                        processed_grid_block_ids.clear()
+                                        show_stable_cycles = 0
+                                        show_no_progress_cycles = 0
+                                        continue
                                     print(f"{current_time()} WARNING: In provider '{gracenote_provider}' show lookup stopped after no progress. Found {len(seen_show_station_ids):,} of {len(expected_show_station_ids):,} expected station shows.")
                                     break
 
@@ -14012,9 +14067,14 @@ def get_gracenote_maps():
                                 })
                                 new_shows_this_pass += 1
 
+                            if retry_page_after_http_429(page):
+                                processed_grid_block_ids.clear()
+                                show_stable_cycles = 0
+                                show_no_progress_cycles = 0
+                                continue
+
                             if grid_row_count > 0:
                                 processed_grid_block_ids.add(grid_block_id)
-                            show_no_progress_cycles = 0
 
                             if new_shows_this_pass > 0:
                                 print(f"{current_time()} INFO: In provider '{gracenote_provider}' added {new_shows_this_pass} new shows. So far have found {len(gracenote_maps_provider_show):,} shows, with {show_provider_missing:,} skipped due to missing Gracenote IDs and {show_provider_other_skips:,} skipped due to a previous entry.")
@@ -14030,9 +14090,19 @@ def get_gracenote_maps():
                                 show_no_progress_cycles = 0
 
                             if expected_show_station_ids.issubset(seen_show_station_ids):
+                                if retry_page_after_http_429(page):
+                                    processed_grid_block_ids.clear()
+                                    show_stable_cycles = 0
+                                    show_no_progress_cycles = 0
+                                    continue
                                 break
 
                             if show_no_progress_cycles >= 20:
+                                if retry_page_after_http_429(page):
+                                    processed_grid_block_ids.clear()
+                                    show_stable_cycles = 0
+                                    show_no_progress_cycles = 0
+                                    continue
                                 print(f"{current_time()} WARNING: In provider '{gracenote_provider}' show lookup stopped after no progress. Found {len(seen_show_station_ids):,} of {len(expected_show_station_ids):,} expected station shows.")
                                 break
 
@@ -14045,6 +14115,10 @@ def get_gracenote_maps():
                             gracenote_map_provider["show_gracenote_id"] = gracenote_map_provider_show["show_gracenote_id"] if gracenote_map_provider_show else None
                             gracenote_map_provider["show_name"] = gracenote_map_provider_show["show_name"] if gracenote_map_provider_show else None
 
+                        browser.close()
+
+                    else:
+                        print(f"{current_time()} ERROR: Failed to process provider '{gracenote_provider}': the station page '{page.title()}' did not contain the expected channels section.")
                         browser.close()
 
                     if gracenote_maps_provider:
@@ -14061,7 +14135,17 @@ def get_gracenote_maps():
                         print(f"{current_time()} INFO: With provider '{gracenote_provider}', added {provider_unique_added:,} unique Gracenote IDs added to final map.")
                         
             except Exception as e:
+                error_message = str(e).casefold()
+                if isinstance(e, PlaywrightError) and (
+                    "target page, context or browser has been closed" in error_message or
+                    "target closed" in error_message
+                ):
+                    print(f"{current_time()} WARNING: Browser window closed while processing provider '{gracenote_provider}'. Discarding its partial results and restarting the provider.")
+                    continue
+
                 print(f"{current_time()} ERROR: Failed to process provider '{gracenote_provider}' using station URL '{gracenote_source_url}' and guide URL '{gracenote_source_url_guide}', responded: {e}")
+
+            gracenote_provider_index += 1
 
         if gracenote_maps:
             print(f"{current_time()} INFO: For Gracenote maps, found {len(gracenote_maps):,} unique stations across all providers.")
@@ -14084,7 +14168,13 @@ def get_gracenote_maps():
                     logo_file_path = os.path.join(image_cache_gracenote_dir, logo_filename)
 
                     if not os.path.exists(logo_file_path):
-                        logo_response = requests.get(station_logo_url, headers=url_headers_extended, timeout=30)
+                        logo_retry_count = 0
+                        while True:
+                            logo_response = requests.get(station_logo_url, headers=url_headers_extended, timeout=30)
+                            if logo_response.status_code != 429:
+                                break
+                            logo_retry_count = cooldown_for_http_429(station_logo_url, logo_retry_count)
+
                         logo_response.raise_for_status()
 
                         with open(logo_file_path, 'wb') as logo_file:
@@ -14115,6 +14205,97 @@ def get_gracenote_maps():
 
     print(f"{current_time()} INFO: Finished process to get Gracenote maps in {int(hours):,} hours | {int(minutes):,} minutes | {int(seconds):,} seconds.")
 
+# If a page starts rejecting for too many requests, pauses for a minute to try again. If still a problem, tries every 5 minutes until resolved.
+def cooldown_for_http_429(url, retry_count):
+    cooldown = 60 if retry_count == 0 else 300
+    cooldown += random.uniform(1, 5)
+    retry_attempt = retry_count + 1
+    print(f"{current_time()} WARNING: Received HTTP 429 for '{url}'. Waiting {cooldown:,.1f} seconds before retry {retry_attempt:,}...")
+    time.sleep(cooldown)
+    return retry_attempt
+
+# Waits for the page condition while checking for rate-limit responses.
+def wait_for_scrape_function(page):
+    retry_state = page._slm_http_429_state
+    deadline = time.monotonic() + retry_state["wait_timeout"] / 1000
+
+    while True:
+        if retry_state["urls"]:
+            return
+
+        remaining_timeout = int((deadline - time.monotonic()) * 1000)
+        if remaining_timeout <= 0:
+            page.wait_for_function(
+                retry_state["wait_for_function"],
+                timeout=1
+            )
+            return
+
+        try:
+            page.wait_for_function(
+                retry_state["wait_for_function"],
+                timeout=min(1000, remaining_timeout)
+            )
+            return
+        except PlaywrightTimeoutError:
+            if retry_state["urls"]:
+                return
+            if time.monotonic() >= deadline:
+                raise
+
+# Retries the page after a TVTV response is rate limited.
+def retry_page_after_http_429(page):
+    retry_state = page._slm_http_429_state
+    if not retry_state["urls"]:
+        return False
+
+    while retry_state["urls"]:
+        rate_limited_url = retry_state["urls"][0]
+        retry_state["urls"].clear()
+        retry_state["retry_count"] = cooldown_for_http_429(
+            rate_limited_url,
+            retry_state["retry_count"]
+        )
+
+        try:
+            response = page.goto(
+                retry_state["url"],
+                wait_until=retry_state["wait_until"],
+                timeout=retry_state["navigation_timeout"]
+            )
+        except PlaywrightError as error:
+            if (
+                retry_state["urls"] and
+                "net::err_http_response_code_failure" in str(error).casefold()
+            ):
+                continue
+            raise
+
+        if response is not None and response.status == 429 and not retry_state["urls"]:
+            retry_state["urls"].append(response.url)
+        if retry_state["urls"]:
+            continue
+
+        if retry_state["delay_ms"]:
+            page.wait_for_timeout(retry_state["delay_ms"])
+        if retry_state["urls"]:
+            continue
+
+        for locator in retry_state["dismiss_selectors"]:
+            try:
+                page.locator(locator).first.click(timeout=5000)
+                break
+            except Exception:
+                pass
+
+        if retry_state["urls"]:
+            continue
+
+        if retry_state["wait_for_function"]:
+            wait_for_scrape_function(page)
+
+    return True
+
 # Open a browser page with configurable scraping setup and readiness handling.
 def open_webpage_for_scrape(
     playwright,
@@ -14128,7 +14309,8 @@ def open_webpage_for_scrape(
     navigation_timeout=120000,
     wait_for_function=None,
     wait_timeout=120000,
-    delay_ms=0
+    delay_ms=0,
+    headless=False
 ):
 
     if browser_args is None:
@@ -14142,9 +14324,6 @@ def open_webpage_for_scrape(
     if viewport is None:
         viewport = {"width": 1600, "height": 1200}
 
-    if user_agent is None:
-        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
-
     if init_script is None:
         init_script = """
             Object.defineProperty(navigator, 'webdriver', {
@@ -14153,30 +14332,79 @@ def open_webpage_for_scrape(
         """
 
     browser = playwright.chromium.launch(
-        headless=True,
+        headless=headless,
         args=browser_args
     )
 
-    context = browser.new_context(viewport=viewport, user_agent=user_agent)
+    context_options = {"viewport": viewport}
+    if user_agent is not None:
+        context_options["user_agent"] = user_agent
+    context = browser.new_context(**context_options)
 
     page = context.new_page()
+
+    retry_state = {
+        "urls": [],
+        "retry_count": 0,
+        "url": url,
+        "wait_until": wait_until,
+        "navigation_timeout": navigation_timeout,
+        "delay_ms": delay_ms,
+        "dismiss_selectors": dismiss_selectors or (),
+        "wait_for_function": wait_for_function,
+        "wait_timeout": wait_timeout
+    }
+    page._slm_http_429_state = retry_state
+
+    # Records TVTV rate-limit responses so the page can be retried.
+    def track_http_429(response):
+        response_host = urllib.parse.urlparse(response.url).hostname or ""
+        if response.status == 429 and (
+            response_host == "tvtv.us" or response_host.endswith(".tvtv.us")
+        ):
+            retry_state["urls"].append(response.url)
+
+    page.on("response", track_http_429)
 
     if init_script:
         page.add_init_script(init_script)
 
-    page.goto(url, wait_until=wait_until, timeout=navigation_timeout)
-
-    for locator in dismiss_selectors or ():
+    try:
         try:
-            page.locator(locator).first.click(timeout=5000)
-        except Exception:
-            pass
+            response = page.goto(url, wait_until=wait_until, timeout=navigation_timeout)
+        except PlaywrightError as error:
+            if (
+                retry_state["urls"] and
+                "net::err_http_response_code_failure" in str(error).casefold()
+            ):
+                response = None
+            else:
+                raise
 
-    if wait_for_function:
-        page.wait_for_function(wait_for_function, timeout=wait_timeout)
+        if response is not None and response.status == 429 and not retry_state["urls"]:
+            retry_state["urls"].append(response.url)
 
-    if delay_ms:
-        page.wait_for_timeout(delay_ms)
+        if not retry_page_after_http_429(page):
+            if delay_ms:
+                page.wait_for_timeout(delay_ms)
+
+            if not retry_page_after_http_429(page):
+                for locator in dismiss_selectors or ():
+                    try:
+                        page.locator(locator).first.click(timeout=5000)
+                        break
+                    except Exception:
+                        pass
+
+                if not retry_page_after_http_429(page):
+                    if wait_for_function:
+                        wait_for_scrape_function(page)
+
+                    retry_page_after_http_429(page)
+
+    except Exception:
+        browser.close()
+        raise
 
     return browser, page
 
