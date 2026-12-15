@@ -42,7 +42,7 @@ slm_port = os.environ.get("SLM_PORT")
 
 # Current Development State
 if slm_environment_version == "PRERELEASE":
-    slm_version = "v2026.12.15.1346"
+    slm_version = "v2026.12.15.1644"
 if slm_environment_port == "PRERELEASE":
     slm_port = 5003
 
@@ -13934,21 +13934,9 @@ def get_gracenote_maps():
 
                         browser.close()
 
-                        browser, page = open_webpage_for_scrape(
+                        browser, page = open_gracenote_guide_page(
                             sync_playwright_session,
-                            gracenote_source_url_guide,
-                            dismiss_selectors=(
-                                "text=Continue without supporting us",
-                                "button:has-text('DISABLE')",
-                                "button:has-text('Go back')"
-                            ),
-                            wait_for_function="""
-                            () => document.querySelector(
-                                '#grid [data-source] [data-id]'
-                            ) !== null
-                        """,
-                            wait_timeout=120000,
-                            delay_ms=7000
+                            gracenote_source_url_guide
                         )
 
                         seen_show_station_ids = set()
@@ -13956,12 +13944,41 @@ def get_gracenote_maps():
                         processed_grid_block_ids = set()
                         show_stable_cycles = 0
                         show_no_progress_cycles = 0
+                        show_no_progress_retry_attempted = False
                         show_provider_missing = 0
                         show_provider_other_skips = 0
                         expected_show_station_ids = {
                             gracenote_map_provider["station_gracenote_id"]
                             for gracenote_map_provider in gracenote_maps_provider
                         }
+
+                        # Reopens a stalled guide page and discards partial show results.
+                        def retry_stalled_show_lookup():
+                            nonlocal browser, page, gracenote_maps_provider_show
+                            nonlocal seen_show_station_ids, seen_grid_block_ids
+                            nonlocal processed_grid_block_ids, show_stable_cycles
+                            nonlocal show_no_progress_cycles, show_provider_missing
+                            nonlocal show_provider_other_skips, show_no_progress_retry_attempted
+
+                            if show_no_progress_retry_attempted:
+                                return False
+
+                            show_no_progress_retry_attempted = True
+                            print(f"{current_time()} WARNING: In provider '{gracenote_provider}' show lookup made no progress. Reopening the guide page once to retry the remaining shows...")
+                            browser, page = open_gracenote_guide_page(
+                                sync_playwright_session,
+                                gracenote_source_url_guide,
+                                browser
+                            )
+                            gracenote_maps_provider_show = []
+                            seen_show_station_ids = set()
+                            seen_grid_block_ids = set()
+                            processed_grid_block_ids = set()
+                            show_stable_cycles = 0
+                            show_no_progress_cycles = 0
+                            show_provider_missing = 0
+                            show_provider_other_skips = 0
+                            return True
 
                         while True:
                             page.evaluate("window.scrollBy(0, 600)")
@@ -14016,6 +14033,8 @@ def get_gracenote_maps():
                                         processed_grid_block_ids.clear()
                                         show_stable_cycles = 0
                                         show_no_progress_cycles = 0
+                                        continue
+                                    if retry_stalled_show_lookup():
                                         continue
                                     print(f"{current_time()} WARNING: In provider '{gracenote_provider}' show lookup stopped after no progress. Found {len(seen_show_station_ids):,} of {len(expected_show_station_ids):,} expected station shows.")
                                     break
@@ -14102,6 +14121,8 @@ def get_gracenote_maps():
                                     processed_grid_block_ids.clear()
                                     show_stable_cycles = 0
                                     show_no_progress_cycles = 0
+                                    continue
+                                if retry_stalled_show_lookup():
                                     continue
                                 print(f"{current_time()} WARNING: In provider '{gracenote_provider}' show lookup stopped after no progress. Found {len(seen_show_station_ids):,} of {len(expected_show_station_ids):,} expected station shows.")
                                 break
@@ -14342,6 +14363,7 @@ def open_webpage_for_scrape(
     context = browser.new_context(**context_options)
 
     page = context.new_page()
+    page.set_default_timeout(120000)
 
     retry_state = {
         "urls": [],
@@ -14407,6 +14429,28 @@ def open_webpage_for_scrape(
         raise
 
     return browser, page
+
+# Opens a Gracenote guide page and waits for its guide grid.
+def open_gracenote_guide_page(playwright, url, browser=None):
+    if browser is not None and browser.is_connected():
+        browser.close()
+
+    return open_webpage_for_scrape(
+        playwright,
+        url,
+        dismiss_selectors=(
+            "text=Continue without supporting us",
+            "button:has-text('DISABLE')",
+            "button:has-text('Go back')"
+        ),
+        wait_for_function="""
+        () => document.querySelector(
+            '#grid [data-source] [data-id]'
+        ) !== null
+    """,
+        wait_timeout=120000,
+        delay_ms=7000
+    )
 
 # Webpage - Tools - CSV Explorer
 @app.route('/tools_csvexplorer', methods=['GET', 'POST'])
